@@ -22,6 +22,9 @@
  *   --timeout=SECS   Request timeout (default 60; live sync uses 300).
  *   --dump           Print the decoded response body.
  *   --show-secrets   Print full URLs, including the key and hash.
+ *   --verify[=PATH]  Verify the TLS certificate. Without PATH, use the
+ *                    system CA store; with PATH, use that CA bundle file.
+ *                    Default: off, matching the live sync ('verify' => FALSE).
  *
  * Exit code: 0 if every tested endpoint returned HTTP 200 with valid JSON,
  * 1 otherwise.
@@ -43,6 +46,7 @@ $opts = [
   'timeout' => 60,
   'dump' => FALSE,
   'show-secrets' => FALSE,
+  'verify' => FALSE,
 ];
 foreach ($args as $arg) {
   if (preg_match('/^--([a-z-]+)(?:=(.*))?$/', $arg, $m)) {
@@ -58,7 +62,12 @@ foreach ($args as $arg) {
 }
 
 if ($ou === NULL || $ou === '') {
-  fwrite(STDERR, "Usage: drush php:script " . __FILE__ . " -- <OU> [--base-url=URL] [--compare] [--timeout=SECS] [--dump] [--show-secrets]\n");
+  fwrite(STDERR, "Usage: drush php:script " . __FILE__ . " -- <OU> [--base-url=URL] [--compare] [--timeout=SECS] [--dump] [--show-secrets] [--verify[=CA_FILE]]\n");
+  exit(1);
+}
+
+if (is_string($opts['verify']) && !is_readable($opts['verify'])) {
+  fwrite(STDERR, "ERROR: CA bundle not readable: {$opts['verify']}\n");
   exit(1);
 }
 
@@ -101,7 +110,12 @@ $display_url = function (string $base) use ($public_key, $hash, $ou, $mask): str
 // ---------------------------------------------------------------------------
 // Test one endpoint.
 // ---------------------------------------------------------------------------
-$test = function (string $label, string $base) use ($build_url, $display_url, $opts): array {
+// Error messages from Guzzle include the full URL: mask the key and hash.
+$scrub = function (string $msg) use ($public_key, $hash, $mask): string {
+  return str_replace([$public_key, $hash], [$mask($public_key), $mask($hash)], $msg);
+};
+
+$test = function (string $label, string $base) use ($build_url, $display_url, $scrub, $opts): array {
   $result = ['ok' => FALSE, 'users' => []];
   echo "\n=== {$label} ===\n";
   echo "URL:  " . $display_url($base) . "\n";
@@ -127,13 +141,18 @@ $test = function (string $label, string $base) use ($build_url, $display_url, $o
   fclose($sock);
   printf("TCP:  %s:%d reachable (%.0f ms)\n", $host, $port, (microtime(TRUE) - $t) * 1000);
 
-  // Same request options as GroupLMSUserSyncAPI::fetchClassListWithRetry().
+  echo "TLS:  certificate verification " . ($opts['verify'] === FALSE
+    ? "OFF (same as live sync)"
+    : "ON (" . ($opts['verify'] === TRUE ? 'system CA store' : $opts['verify']) . ")") . "\n";
+
+  // Same request options as GroupLMSUserSyncAPI::fetchClassListWithRetry(),
+  // except 'verify', which follows --verify.
   $client = \Drupal::httpClient();
   $t = microtime(TRUE);
   try {
     $response = $client->get($build_url($base), [
       'http_errors' => TRUE,
-      'verify' => FALSE,
+      'verify' => $opts['verify'],
       'timeout' => (int) $opts['timeout'],
       'connect_timeout' => 30,
       'headers' => [
@@ -143,12 +162,12 @@ $test = function (string $label, string $base) use ($build_url, $display_url, $o
     ]);
   }
   catch (ConnectException $e) {
-    echo "HTTP: FAIL - connection error: " . $e->getMessage() . "\n";
+    echo "HTTP: FAIL - connection error: " . $scrub($e->getMessage()) . "\n";
     return $result;
   }
   catch (RequestException $e) {
     $code = $e->hasResponse() ? $e->getResponse()->getStatusCode() : 'n/a';
-    echo "HTTP: FAIL - status {$code}: " . $e->getMessage() . "\n";
+    echo "HTTP: FAIL - status {$code}: " . $scrub($e->getMessage()) . "\n";
     if ($e->hasResponse()) {
       echo "Body (first 500 chars):\n" . substr((string) $e->getResponse()->getBody(), 0, 500) . "\n";
     }
