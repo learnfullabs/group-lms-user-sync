@@ -148,6 +148,17 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
   protected const BATCH_SIZE = 5;
 
   /**
+   * LMS role IDs that enrollUser() maps to a group role.
+   *
+   * Keep in step with the switch in enrollUser(). Roles 109, 116 and 129 are
+   * ignored on purpose; any other ID is unknown and the account is skipped
+   * before a Drupal user is created for it.
+   *
+   * @var int[]
+   */
+  protected const ENROLLABLE_ROLE_IDS = [102, 106, 107, 110, 111, 112, 113, 114, 115, 117, 124, 126];
+
+  /**
    * Sync users/class groups from the LMI AP Endpoint to Drupal Groups.
    *
    * @param int|null $batch_offset
@@ -206,6 +217,8 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
         $ous_empty = 0;
         $ous_invalid = 0;
         $ous_failed = 0;
+        $accounts_failed = 0;
+        $accounts_unknown_role = 0;
         foreach ($group_ids as $group_id) {
 
           // Get Group metadata.
@@ -336,18 +349,49 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                       //   '@groupid' => $group_id,
                       //   '@role_id' => $role_id,
                       // ]);
+                    } elseif (!in_array((int) $role_id, self::ENROLLABLE_ROLE_IDS, TRUE)) {
+                      // Unknown role: skip before creating a Drupal user, so
+                      // no account is left behind that is never enrolled.
+                      $accounts_unknown_role++;
+                      $this->logger->warning('Skipped @user in OU @ou, group "@group_name" (gid @gid): unknown LMS role id @role_id. No account was created and no enrollment was made.', [
+                        '@user' => $username,
+                        '@ou' => $ou,
+                        '@group_name' => $group_name,
+                        '@gid' => $group_id,
+                        '@role_id' => $role_id,
+                      ]);
                     } else {
 
-                      $user_object = user_load_by_name($username);
-                      if (!$user_object) {
-                        $user_email = $username . '@uwaterloo.ca';
-                        $this->createNewUser($username, $user_email, $role_id);
-                      } else {
-                        // User exists - check if they have the appropriate Drupal system role.
-                        $this->ensureUserHasSystemRole($user_object, $role_id);
-                      }
+                      // One account's failure must not stop the rest of the
+                      // run (a \TypeError or \Error would end the whole cron
+                      // run, not only this batch).
+                      try {
+                        $user_object = user_load_by_name($username);
+                        if (!$user_object) {
+                          $user_email = $username . '@uwaterloo.ca';
+                          if (!$this->createNewUser($username, $user_email, $role_id)) {
+                            // createNewUser() has logged the failure.
+                            $accounts_failed++;
+                            continue;
+                          }
+                        } else {
+                          // User exists - check if they have the appropriate Drupal system role.
+                          $this->ensureUserHasSystemRole($user_object, $role_id);
+                        }
 
-                      $this->enrollUser($group_id, $username, $role_id, $ou);
+                        $this->enrollUser($group_id, $username, $role_id, $ou);
+                      }
+                      catch (\Throwable $e) {
+                        $accounts_failed++;
+                        $this->logger->error('Failed to sync @user in OU @ou, group "@group_name" (gid @gid): @class: @message. Continuing with the next account.', [
+                          '@user' => $username,
+                          '@ou' => $ou,
+                          '@group_name' => $group_name,
+                          '@gid' => $group_id,
+                          '@class' => get_class($e),
+                          '@message' => $this->sanitizeErrorMessage($e->getMessage()),
+                        ]);
+                      }
                     } // end if role
                   } // end $account loop
                 } // end classList loop
@@ -369,9 +413,11 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           '@empty' => $ous_empty,
           '@invalid' => $ous_invalid,
           '@failed' => $ous_failed,
+          '@accounts_failed' => $accounts_failed,
+          '@unknown_role' => $accounts_unknown_role,
         ];
-        $summary = 'LMS sync finished (@batch): @groups group(s), @ous OU(s). Synced: @synced. Empty roster, removals skipped: @empty. Unexpected roster, OU skipped: @invalid. Request failed or response not JSON, OU skipped: @failed.';
-        if ($ous_invalid > 0 || $ous_failed > 0) {
+        $summary = 'LMS sync finished (@batch): @groups group(s), @ous OU(s). Synced: @synced. Empty roster, removals skipped: @empty. Unexpected roster, OU skipped: @invalid. Request failed or response not JSON, OU skipped: @failed. Accounts failed: @accounts_failed. Accounts with unknown LMS role, skipped: @unknown_role.';
+        if ($ous_invalid > 0 || $ous_failed > 0 || $accounts_failed > 0 || $accounts_unknown_role > 0) {
           $this->logger->warning($summary, $summary_args);
         }
         else {
@@ -606,6 +652,17 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
     } else {
       $group_name = $group->label();
       $user_obj = user_load_by_name($username);
+
+      if (!$user_obj) {
+        // getMember() requires an account; passing FALSE is a fatal TypeError.
+        $this->logger->error('Could not enroll @username in group "@group_name" (gid @gid), OU @ou: no Drupal user with that username exists.', [
+          '@username' => $username,
+          '@group_name' => $group_name,
+          '@gid' => $group_id,
+          '@ou' => $ou,
+        ]);
+        return;
+      }
 
       // if (!$user_obj) {
       //   // if User does not exist in Drupal, create the user account first.
@@ -842,7 +899,9 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
       try {
         $request = $client->get($url, [
           'http_errors' => TRUE,
-          'verify' => FALSE,
+          // The endpoint's certificate is issued under GlobalSign's
+          // non-public root, which is in this server's system CA store.
+          'verify' => TRUE,
           'timeout' => 300,
           'connect_timeout' => 30,
           'headers' => [
@@ -894,8 +953,8 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
       } catch (\GuzzleHttp\Exception\RequestException $e) {
         // HTTP error status or other request error - retry.
         $attempt++;
-        $status = $e->hasResponse() ? $e->getResponse()->getStatusCode() : 'none';
-        $last_error = 'HTTP status ' . $status . ': ' . $this->sanitizeErrorMessage($e->getMessage());
+        $status = $e->hasResponse() ? 'HTTP status ' . $e->getResponse()->getStatusCode() : 'no HTTP response';
+        $last_error = $status . ': ' . $this->sanitizeErrorMessage($e->getMessage());
         $this->logger->warning('LMS API request failed for OU @ou in group "@group_name" (gid @gid), attempt @attempt/@max: @message', $context + [
           '@attempt' => $attempt,
           '@max' => $max_retries,
