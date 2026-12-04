@@ -201,6 +201,11 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
          * add new members if any, don't add members to the Group if they are
          * members already */
         $groups_processed = 0;
+        $ous_processed = 0;
+        $ous_synced = 0;
+        $ous_empty = 0;
+        $ous_invalid = 0;
+        $ous_failed = 0;
         foreach ($group_ids as $group_id) {
 
           // Get Group metadata.
@@ -222,17 +227,57 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                * Loop through all OUs for a Group, make the API call for each OU
                * value.
                * */
-              $classList = $this->fetchClassListWithRetry($client, $request_url . $ou . '/');
+              $ous_processed++;
+              $classList = $this->fetchClassListWithRetry($client, $request_url . $ou . '/', $ou, $group_name, $group_id);
 
               if ($classList === FALSE) {
-                // Request failed after retries, skip this OU but continue with others.
-                $this->logger->error('Failed to fetch class list for OU @ou after retries', ['@ou' => $ou]);
+                // fetchClassListWithRetry() has logged why. Skip this OU but
+                // continue with the others.
+                $ous_failed++;
                 continue;
               }
 
+              // Never remove enrollments based on a roster we can't trust:
+              // a malformed response skips the OU entirely, and an empty
+              // roster skips removals (there is nobody to add either). Ending
+              // an OU's enrollments is done by removing the OU from the group,
+              // which unenrollMembersWithInvalidOUs() handles without the API.
+              $roster_error = $this->validateClassList($classList);
+              if ($roster_error !== NULL) {
+                $ous_invalid++;
+                $this->logger->error('Skipped OU @ou in group "@group_name" (gid @gid): the LMS API returned an unexpected roster (@reason). No enrollments were added or removed for this OU.', [
+                  '@ou' => $ou,
+                  '@group_name' => $group_name,
+                  '@gid' => $group_id,
+                  '@reason' => $roster_error,
+                ]);
+                continue;
+              }
+
+              if ($this->countClassListAccounts($classList) === 0) {
+                $ous_empty++;
+                $at_risk = $this->countMembersWithOu($group_id, $ou);
+                if ($at_risk > 0) {
+                  $this->logger->warning('OU @ou in group "@group_name" (gid @gid): the LMS API returned an empty roster, but @count member(s) are enrolled through this OU. Their enrollments were kept. If the course has ended, remove the OU from the group.', [
+                    '@ou' => $ou,
+                    '@group_name' => $group_name,
+                    '@gid' => $group_id,
+                    '@count' => $at_risk,
+                  ]);
+                }
+                else {
+                  $this->logger->info('OU @ou in group "@group_name" (gid @gid): the LMS API returned an empty roster and no members are enrolled through this OU. Nothing to do.', [
+                    '@ou' => $ou,
+                    '@group_name' => $group_name,
+                    '@gid' => $group_id,
+                  ]);
+                }
+                continue;
+              }
+
+              $ous_synced++;
+
               if (is_array($classList) && (count($classList) > 0)) {
-
-
 
                 $this->unEnrollUser($group_id, $classList, $ou);
                 foreach ($classList as $grouping) {
@@ -313,6 +358,24 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           // Clear entity cache after each group to free memory.
           $groups_processed++;
           $this->clearEntityMemory();
+        }
+
+        // One summary entry per run (per queue batch when run from cron).
+        $summary_args = [
+          '@batch' => $batch_offset === NULL ? 'all groups' : 'batch at offset ' . $batch_offset,
+          '@groups' => $groups_processed,
+          '@ous' => $ous_processed,
+          '@synced' => $ous_synced,
+          '@empty' => $ous_empty,
+          '@invalid' => $ous_invalid,
+          '@failed' => $ous_failed,
+        ];
+        $summary = 'LMS sync finished (@batch): @groups group(s), @ous OU(s). Synced: @synced. Empty roster, removals skipped: @empty. Unexpected roster, OU skipped: @invalid. Request failed or response not JSON, OU skipped: @failed.';
+        if ($ous_invalid > 0 || $ous_failed > 0) {
+          $this->logger->warning($summary, $summary_args);
+        }
+        else {
+          $this->logger->info($summary, $summary_args);
         }
       } else {
         // Endpoint URL was not set or is empty
@@ -749,17 +812,31 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
    *   The HTTP client.
    * @param string $url
    *   The API URL to fetch.
+   * @param string $ou
+   *   The OU being fetched, for log messages.
+   * @param string $group_name
+   *   The group's label, for log messages.
+   * @param int|string $group_id
+   *   The group's ID, for log messages.
    * @param int $max_retries
    *   Maximum number of retry attempts.
    *
-   * @return array|false
-   *   The decoded class list array on success, or FALSE on failure.
+   * @return mixed
+   *   The decoded JSON on success (callers must validate its structure with
+   *   validateClassList()), or FALSE on failure. Every failure is logged here,
+   *   once, with its reason.
    */
-  private function fetchClassListWithRetry($client, $url, $max_retries = 3)
+  private function fetchClassListWithRetry($client, $url, $ou, $group_name, $group_id, $max_retries = 3)
   {
     // Retry delays: 30 seconds after first failure, 2 minutes after second.
     $retry_delays = [30, 120];
     $attempt = 0;
+    $last_error = '';
+    $context = [
+      '@ou' => $ou,
+      '@group_name' => $group_name,
+      '@gid' => $group_id,
+    ];
 
     while ($attempt < $max_retries) {
       try {
@@ -774,19 +851,40 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           ],
         ]);
 
-        if (!empty($request) && $request->getBody()) {
-          return json_decode($request->getBody());
+        // An empty or non-JSON body (an HTML error page, a truncated
+        // response, text that isn't valid UTF-8) is a failure, not an empty
+        // roster. Not retried: a server that answers 200 with a bad body
+        // usually keeps doing so.
+        $body = (string) $request->getBody();
+        $data = json_decode($body);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+          $this->logger->error('Skipped OU @ou in group "@group_name" (gid @gid): the LMS API returned HTTP @status but the body is not valid JSON (@json_error; @bytes bytes, Content-Type "@type"). No enrollments were added or removed for this OU.', $context + [
+            '@status' => $request->getStatusCode(),
+            '@json_error' => json_last_error_msg(),
+            '@bytes' => strlen($body),
+            '@type' => $request->getHeaderLine('Content-Type'),
+          ]);
+          return FALSE;
+        }
+        if ($data === FALSE) {
+          // A JSON "false" body would be indistinguishable from this method's
+          // failure value, so log it here.
+          $this->logger->error('Skipped OU @ou in group "@group_name" (gid @gid): the LMS API returned HTTP @status with the JSON value false instead of a roster. No enrollments were added or removed for this OU.', $context + [
+            '@status' => $request->getStatusCode(),
+          ]);
+          return FALSE;
         }
 
-        return [];
+        return $data;
 
       } catch (\GuzzleHttp\Exception\ConnectException $e) {
-        // Connection timeout - retry.
+        // Could not connect (DNS, refused, timeout, TLS) - retry.
         $attempt++;
-        $this->logger->warning('API request timeout (attempt @attempt/@max): @url', [
+        $last_error = $this->sanitizeErrorMessage($e->getMessage());
+        $this->logger->warning('LMS API connection failed for OU @ou in group "@group_name" (gid @gid), attempt @attempt/@max: @message', $context + [
           '@attempt' => $attempt,
           '@max' => $max_retries,
-          '@url' => $url,
+          '@message' => $last_error,
         ]);
 
         if ($attempt < $max_retries) {
@@ -794,12 +892,14 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
         }
 
       } catch (\GuzzleHttp\Exception\RequestException $e) {
-        // Other request errors - retry.
+        // HTTP error status or other request error - retry.
         $attempt++;
-        $this->logger->warning('API request failed (attempt @attempt/@max): @message', [
+        $status = $e->hasResponse() ? $e->getResponse()->getStatusCode() : 'none';
+        $last_error = 'HTTP status ' . $status . ': ' . $this->sanitizeErrorMessage($e->getMessage());
+        $this->logger->warning('LMS API request failed for OU @ou in group "@group_name" (gid @gid), attempt @attempt/@max: @message', $context + [
           '@attempt' => $attempt,
           '@max' => $max_retries,
-          '@message' => $e->getMessage(),
+          '@message' => $last_error,
         ]);
 
         if ($attempt < $max_retries) {
@@ -808,12 +908,124 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
 
       } catch (\Exception $e) {
         // Unexpected error - log and fail immediately.
-        watchdog_exception('group_lms_user_sync', $e);
+        $this->logger->error('Skipped OU @ou in group "@group_name" (gid @gid): unexpected @class while fetching the roster: @message. No enrollments were added or removed for this OU.', $context + [
+          '@class' => get_class($e),
+          '@message' => $this->sanitizeErrorMessage($e->getMessage()),
+        ]);
         return FALSE;
       }
     }
 
+    $this->logger->error('Skipped OU @ou in group "@group_name" (gid @gid): the LMS API request failed on all @max attempt(s). Last error: @message. No enrollments were added or removed for this OU.', $context + [
+      '@max' => $max_retries,
+      '@message' => $last_error,
+    ]);
     return FALSE;
+  }
+
+  /**
+   * Check that a decoded API response has the structure the sync expects.
+   *
+   * Expected: a list of groupings, each a list or object of accounts, each
+   * account an object with a non-empty username and a role id.
+   *
+   * @param mixed $classList
+   *   The decoded JSON response.
+   *
+   * @return string|null
+   *   NULL if the structure is valid (including an empty list), otherwise a
+   *   short description of the first problem found, safe to log (it contains
+   *   no personal data).
+   */
+  private function validateClassList($classList): ?string
+  {
+    if (!is_array($classList)) {
+      return 'expected a list of groupings, got ' . gettype($classList);
+    }
+
+    $position = 0;
+    foreach ($classList as $grouping) {
+      $position++;
+      if (!is_array($grouping) && !is_object($grouping)) {
+        return 'grouping ' . $position . ' is ' . gettype($grouping) . ', not a list of accounts';
+      }
+
+      $account_position = 0;
+      foreach ($grouping as $account) {
+        $account_position++;
+        $where = 'account ' . $account_position . ' in grouping ' . $position;
+        if (!is_object($account)) {
+          return $where . ' is ' . gettype($account) . ', not an object';
+        }
+        if (!isset($account->username) || !is_scalar($account->username) || trim((string) $account->username) === '') {
+          return $where . ' has no username';
+        }
+        if (!isset($account->role) || !is_object($account->role) || !isset($account->role->id) || !is_scalar($account->role->id)) {
+          return $where . ' has no role id';
+        }
+      }
+    }
+
+    return NULL;
+  }
+
+  /**
+   * Count the accounts in a class list that passed validateClassList().
+   *
+   * @param array $classList
+   *   The decoded, validated JSON response.
+   *
+   * @return int
+   *   The number of accounts across all groupings.
+   */
+  private function countClassListAccounts(array $classList): int
+  {
+    $count = 0;
+    foreach ($classList as $grouping) {
+      $count += count((array) $grouping);
+    }
+    return $count;
+  }
+
+  /**
+   * Count a group's members whose enrollment came from a given OU.
+   *
+   * @param int|string $group_id
+   *   The group ID.
+   * @param string $ou
+   *   The OU value stored on the membership's field_course_ou.
+   *
+   * @return int
+   *   The number of memberships tagged with this OU.
+   */
+  private function countMembersWithOu($group_id, $ou): int
+  {
+    return (int) \Drupal::entityTypeManager()->getStorage('group_relationship')->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('gid', $group_id)
+      ->condition('plugin_id', 'group_membership')
+      ->condition('field_course_ou', $ou)
+      ->count()
+      ->execute();
+  }
+
+  /**
+   * Make an exception message safe and readable for the log.
+   *
+   * Guzzle exception messages include the full URL, which carries the public
+   * key and the hashed private key, and may include part of the response body
+   * over several lines.
+   *
+   * @param string $text
+   *   The message to clean.
+   *
+   * @return string
+   *   The message on one line, with the key and hash replaced by "[redacted]".
+   */
+  private function sanitizeErrorMessage(string $text): string
+  {
+    $text = preg_replace('#/key/[^/\s]+/hash/[^/\s]+#', '/key/[redacted]/hash/[redacted]', $text);
+    return trim(preg_replace('/\s+/', ' ', $text));
   }
 
   /**
