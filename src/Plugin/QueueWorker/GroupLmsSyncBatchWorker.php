@@ -12,10 +12,19 @@ use Symfony\Component\DependencyInjection\ContainerInterface;
 /**
  * Processes group LMS sync batches.
  *
+ * Not run by Drupal cron (no "cron" key): Drupal cron runs inside a web
+ * request, where memory builds up across batches. A system crontab runs
+ * one batch per drush process instead, every 2 minutes, under flock:
+ *
+ * @code
+ * drush queue:run group_lms_user_sync_batch -v --items-limit=1 --lease-time=900
+ * @endcode
+ *
+ * hook_cron() still fills the queue.
+ *
  * @QueueWorker(
  *   id = "group_lms_user_sync_batch",
- *   title = @Translation("Group LMS User Sync Batch"),
- *   cron = {"time" = 120}
+ *   title = @Translation("Group LMS User Sync Batch")
  * )
  */
 class GroupLmsSyncBatchWorker extends QueueWorkerBase implements ContainerFactoryPluginInterface {
