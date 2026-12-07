@@ -4,6 +4,7 @@ namespace Drupal\group_lms_user_sync\Plugin\QueueWorker;
 
 use Drupal\Core\Plugin\ContainerFactoryPluginInterface;
 use Drupal\Core\Queue\QueueWorkerBase;
+use Drupal\Core\Queue\SuspendQueueException;
 use Drupal\group_lms_user_sync\GroupLMSUserSyncAPI;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
@@ -79,6 +80,16 @@ class GroupLmsSyncBatchWorker extends QueueWorkerBase implements ContainerFactor
     ]);
 
     $result = $this->syncApi->syncUsersToGroups($offset, $limit);
+
+    if (!$result) {
+      // The run stopped early (LMS API down or rejecting the key) or could not
+      // start (missing keys or endpoint). Put the batch back and stop
+      // processing the queue; it is retried on the next run. Core cron logs
+      // a suspended queue only at debug level, so log it here.
+      $message = sprintf('LMS sync batch at offset %d did not complete, so the queue was paused. The batch stays in the queue and is retried on the next run. The error above says why.', $offset);
+      $this->logger->warning($message);
+      throw new SuspendQueueException($message);
+    }
 
     $this->logger->info('Batch completed: offset @offset. Result: @result', [
       '@offset' => $offset,

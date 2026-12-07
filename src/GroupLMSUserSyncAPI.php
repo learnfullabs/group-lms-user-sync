@@ -148,6 +148,14 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
   protected const BATCH_SIZE = 5;
 
   /**
+   * Stop a run after this many OU requests in a row have failed.
+   *
+   * At that point the LMS API is most likely down or rejecting the key, and
+   * every further request would fail the same way.
+   */
+  protected const MAX_CONSECUTIVE_FAILED_OUS = 3;
+
+  /**
    * LMS role IDs that enrollUser() maps to a group role.
    *
    * Keep in step with the switch in enrollUser(). Roles 109, 116 and 129 are
@@ -219,6 +227,8 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
         $ous_failed = 0;
         $accounts_failed = 0;
         $accounts_unknown_role = 0;
+        $consecutive_failed_ous = 0;
+        $stopped_in = NULL;
         foreach ($group_ids as $group_id) {
 
           // Get Group metadata.
@@ -245,10 +255,20 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
 
               if ($classList === FALSE) {
                 // fetchClassListWithRetry() has logged why. Skip this OU but
-                // continue with the others.
+                // continue with the others, unless the API looks down.
                 $ous_failed++;
+                $consecutive_failed_ous++;
+                if ($consecutive_failed_ous >= self::MAX_CONSECUTIVE_FAILED_OUS) {
+                  // The LMS API looks down or is rejecting the key. Leave
+                  // both the OU loop and the group loop; the summary below
+                  // logs the stop.
+                  $stopped_in = sprintf('"%s" (gid %d)', $group_name, $group_id);
+                  $groups_processed++;
+                  break 2;
+                }
                 continue;
               }
+              $consecutive_failed_ous = 0;
 
               // Never remove enrollments based on a roster we can't trust:
               // a malformed response skips the OU entirely, and an empty
@@ -417,6 +437,15 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           '@unknown_role' => $accounts_unknown_role,
         ];
         $summary = 'LMS sync finished (@batch): @groups group(s), @ous OU(s). Synced: @synced. Empty roster, removals skipped: @empty. Unexpected roster, OU skipped: @invalid. Request failed or response not JSON, OU skipped: @failed. Accounts failed: @accounts_failed. Accounts with unknown LMS role, skipped: @unknown_role.';
+        if ($stopped_in !== NULL) {
+          $summary = str_replace('LMS sync finished', 'LMS sync STOPPED EARLY', $summary) . ' Stopped in group @stopped_in after @max OU requests in a row failed: the LMS API is probably down or rejecting the key. Groups after it in this run were not synced.';
+          $summary_args['@stopped_in'] = $stopped_in;
+          $summary_args['@max'] = self::MAX_CONSECUTIVE_FAILED_OUS;
+          $this->logger->error($summary, $summary_args);
+          // Callers treat FALSE as a failed run; the queue worker suspends
+          // the queue so the batch is retried later.
+          return FALSE;
+        }
         if ($ous_invalid > 0 || $ous_failed > 0 || $accounts_failed > 0 || $accounts_unknown_role > 0) {
           $this->logger->warning($summary, $summary_args);
         }
@@ -952,9 +981,21 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
         }
 
       } catch (\GuzzleHttp\Exception\RequestException $e) {
-        // HTTP error status or other request error - retry.
+        $code = $e->hasResponse() ? $e->getResponse()->getStatusCode() : 0;
+
+        // A 4xx (bad key, wrong URL, bad request) gives the same answer on a
+        // retry, so fail at once. 429 (rate limited) is worth retrying.
+        if ($code >= 400 && $code < 500 && $code !== 429) {
+          $this->logger->error('Skipped OU @ou in group "@group_name" (gid @gid): the LMS API returned HTTP @code, which is not retried: @message. No enrollments were added or removed for this OU.', $context + [
+            '@code' => $code,
+            '@message' => $this->sanitizeErrorMessage($e->getMessage()),
+          ]);
+          return FALSE;
+        }
+
+        // 5xx, 429, or no response - retry.
         $attempt++;
-        $status = $e->hasResponse() ? 'HTTP status ' . $e->getResponse()->getStatusCode() : 'no HTTP response';
+        $status = $code ? 'HTTP status ' . $code : 'no HTTP response';
         $last_error = $status . ': ' . $this->sanitizeErrorMessage($e->getMessage());
         $this->logger->warning('LMS API request failed for OU @ou in group "@group_name" (gid @gid), attempt @attempt/@max: @message', $context + [
           '@attempt' => $attempt,

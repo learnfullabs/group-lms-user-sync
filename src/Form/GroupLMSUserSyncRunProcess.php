@@ -100,7 +100,7 @@ class GroupLMSUserSyncRunProcess extends FormBase {
     if ($res) {
       $this->messenger->addMessage($this->t('Synced users/group from the LMI Endpoint ! ' . $this->api->getAPIEndpoint()));
     } else {
-      $this->messenger->AddError($this->t('Unknown Error - Please check the Database Log table for more information !'));
+      $this->messenger->AddError($this->t('The LMS sync did not complete. See the group_lms_user_sync entries in the Database Log for why.'));
     }
   }
 

@@ -44,7 +44,7 @@ class GroupLMSUserSyncCommands extends DrushCommands {
     if ($res) {
       $this->io()->success('Synced users/group from the LMI Endpoint ! ' . $this->api->getAPIEndpoint());
     } else {
-      $this->io()->error('Unknown Error - Please check the Database Log table for more information !');
+      $this->io()->error('The LMS sync did not complete. See the group_lms_user_sync entries in the Database Log for why.');
     }
   }
 
