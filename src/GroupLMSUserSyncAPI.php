@@ -169,15 +169,15 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
   /**
    * Sync users/class groups from the LMI AP Endpoint to Drupal Groups.
    *
-   * @param int|null $batch_offset
-   *   Optional offset for batch processing. If NULL, processes all groups.
-   * @param int|null $batch_limit
-   *   Optional limit for batch processing. If NULL, uses default BATCH_SIZE.
+   * @param array|null $group_ids
+   *   The group IDs to sync (one queue batch). Groups that are no longer
+   *   eligible (see getGroupIds()) are skipped. NULL syncs all eligible
+   *   groups.
    *
    * @return int
    *   TRUE on success or FALSE on error
    */
-  public function syncUsersToGroups(?int $batch_offset = NULL, ?int $batch_limit = NULL): int
+  public function syncUsersToGroups(?array $group_ids = NULL): int
   {
     if (isset($this->endpoint_id) && !empty($this->endpoint_id)) {
 
@@ -207,12 +207,22 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
 
 
         // Get a list of all the Groups in Drupal
-        $group_ids = $this->getGroupIds();
-
-        // Apply batch offset/limit if provided.
-        if ($batch_offset !== NULL) {
-          $limit = $batch_limit ?? self::BATCH_SIZE;
-          $group_ids = array_slice($group_ids, $batch_offset, $limit);
+        $eligible = $this->getGroupIds();
+        if ($group_ids === NULL) {
+          $batch_label = 'all groups';
+          $group_ids = $eligible;
+        }
+        else {
+          $batch_label = 'gids ' . implode(', ', $group_ids);
+          // A queued batch can name a group that was unpublished or had sync
+          // turned off after it was queued: skip those.
+          $skipped = array_diff($group_ids, $eligible);
+          if ($skipped) {
+            $this->logger->info('Skipped gid(s) @gids: no longer published with LMS sync enabled.', [
+              '@gids' => implode(', ', $skipped),
+            ]);
+          }
+          $group_ids = array_values(array_intersect($group_ids, $eligible));
         }
     
 
@@ -426,7 +436,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
 
         // One summary entry per run (per queue batch when run from cron).
         $summary_args = [
-          '@batch' => $batch_offset === NULL ? 'all groups' : 'batch at offset ' . $batch_offset,
+          '@batch' => $batch_label,
           '@groups' => $groups_processed,
           '@ous' => $ous_processed,
           '@synced' => $ous_synced,
@@ -600,7 +610,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
    * @return array
    *   Array of Group IDs or an empty array if empty
    */
-  private function getGroupIds(): array
+  public function getGroupIds(): array
   {
     $group_ids = [];
 

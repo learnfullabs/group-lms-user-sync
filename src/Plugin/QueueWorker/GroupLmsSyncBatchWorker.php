@@ -71,28 +71,33 @@ class GroupLmsSyncBatchWorker extends QueueWorkerBase implements ContainerFactor
    * {@inheritdoc}
    */
   public function processItem($data) {
-    $offset = $data['offset'] ?? 0;
-    $limit = $data['limit'] ?? 10;
+    if (empty($data['gids']) || !is_array($data['gids'])) {
+      // An item in the old offset/limit format, queued before this version.
+      // Drop it: the next pass queues the groups by ID.
+      $this->logger->warning('Dropped an LMS sync queue item without group IDs (old offset format). The next pass queues groups by ID.');
+      return;
+    }
+    $gids = array_map('intval', $data['gids']);
+    $label = implode(', ', $gids);
 
-    $this->logger->info('Processing batch: offset @offset, limit @limit', [
-      '@offset' => $offset,
-      '@limit' => $limit,
+    $this->logger->info('Processing batch: gids @gids', [
+      '@gids' => $label,
     ]);
 
-    $result = $this->syncApi->syncUsersToGroups($offset, $limit);
+    $result = $this->syncApi->syncUsersToGroups($gids);
 
     if (!$result) {
       // The run stopped early (LMS API down or rejecting the key) or could not
       // start (missing keys or endpoint). Put the batch back and stop
       // processing the queue; it is retried on the next run. Core cron logs
       // a suspended queue only at debug level, so log it here.
-      $message = sprintf('LMS sync batch at offset %d did not complete, so the queue was paused. The batch stays in the queue and is retried on the next run. The error above says why.', $offset);
+      $message = sprintf('LMS sync batch for gids %s did not complete, so the queue was paused. The batch stays in the queue and is retried on the next run. The error above says why.', $label);
       $this->logger->warning($message);
       throw new SuspendQueueException($message);
     }
 
-    $this->logger->info('Batch completed: offset @offset. Result: @result', [
-      '@offset' => $offset,
+    $this->logger->info('Batch completed: gids @gids. Result: @result', [
+      '@gids' => $label,
       '@result' => $result,
     ]);
   }

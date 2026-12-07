@@ -22,8 +22,9 @@ function group_lms_user_sync_cron() {
     // Get the GroupLMSUserSyncAPI service.
     $sync_service = \Drupal::service('group_lms_user_sync.api');
 
-    // Get total groups and batch size.
-    $total_groups = $sync_service->getGroupCount();
+    // Get the groups to sync and the batch size.
+    $group_ids = $sync_service->getGroupIds();
+    $total_groups = count($group_ids);
     $batch_size = $sync_service->getBatchSize();
 
     if ($total_groups === 0) {
@@ -36,10 +37,11 @@ function group_lms_user_sync_cron() {
     
     // Only queue if the queue is empty (prevent duplicate queuing).
     if ($queue->numberOfItems() === 0) {
-      for ($offset = 0; $offset < $total_groups; $offset += $batch_size) {
+      // Queue group IDs, not offsets: the group list is sorted by last
+      // change, so offsets shift whenever a group is edited mid-pass.
+      foreach (array_chunk($group_ids, $batch_size) as $chunk) {
         $queue->createItem([
-          'offset' => $offset,
-          'limit' => $batch_size,
+          'gids' => array_map('intval', $chunk),
         ]);
       }
       \Drupal::logger('group_lms_user_sync')->info('Queued @count batches for @total groups (batch size: @size).', [
