@@ -885,8 +885,8 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
    */
   private function fetchClassListWithRetry($client, $url, $ou, $group_name, $group_id, $max_retries = 3)
   {
-    // Retry delays: 30 seconds after first failure, 2 minutes after second.
-    $retry_delays = [30, 120];
+    // Retry delays: 10 seconds after first failure, 30 seconds after second.
+    $retry_delays = [10, 30];
     $attempt = 0;
     $last_error = '';
     $context = [
@@ -902,8 +902,9 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           // The endpoint's certificate is issued under GlobalSign's
           // non-public root, which is in this server's system CA store.
           'verify' => TRUE,
-          'timeout' => 300,
-          'connect_timeout' => 30,
+          // The largest class tested (641 accounts) took 3-5 s.
+          'timeout' => 90,
+          'connect_timeout' => 10,
           'headers' => [
             'Content-Type' => 'application/json',
             'Accept' => 'application/json',
