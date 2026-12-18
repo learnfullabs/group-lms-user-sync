@@ -749,11 +749,6 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
             $group->addMember($user_obj, ['group_roles' => ['course_synced-creator']]);
             break;
 
-          // EDITOR
-          case 113: // ROLE_ID_STAFF
-            $group->addMember($user_obj, ['group_roles' => ['course_synced-content_editor']]);
-            break;
-
           // STUDENT
           case 107: //ROLE_ID_STUDENT
             $group->addMember($user_obj);
@@ -762,6 +757,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           // VIEW
           case 102: // ROLE_ID_ADMINISTRATOR
           case 106: // ROLE_ID_INSTRUCTOR
+          case 113: // ROLE_ID_STAFF
           case 114: // ROLE_ID_TA_LEVEL_1
           case 126: // ROLE_ID_TA_LEVEL_15
           case 117: // ROLE_ID_TA_LEVEL_2
@@ -1260,11 +1256,11 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
       case 110: // ROLE_ID_COURSE_MANAGER
       case 111: // ROLE_ID_CEL_COURSE_EDITOR
       case 102: // ROLE_ID_ADMINISTRATOR
-      case 113: // ROLE_ID_STAFF
         $drupal_role_id = "cel_staff";
         break;
 
       case 106: // ROLE_ID_INSTRUCTOR
+      case 113: // ROLE_ID_STAFF
         $drupal_role_id = "faculty";
         break;
 
