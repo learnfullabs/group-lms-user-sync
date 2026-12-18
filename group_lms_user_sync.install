@@ -1,0 +1,36 @@
+<?php
+
+/**
+ * @file
+ * Install, update and uninstall functions for Group LMS User Sync.
+ */
+
+use Drupal\Core\Config\FileStorage;
+use Drupal\Core\Entity\EntityTypeInterface;
+
+/**
+ * Add the LMS sync activity report (lms_sync_event entity and its view).
+ */
+function group_lms_user_sync_update_10001() {
+  $update_manager = \Drupal::entityDefinitionUpdateManager();
+  if (!$update_manager->getEntityType('lms_sync_event')) {
+    $entity_type = \Drupal::entityTypeManager()->getDefinition('lms_sync_event');
+    assert($entity_type instanceof EntityTypeInterface);
+    $update_manager->installEntityType($entity_type);
+  }
+
+  // Install the report view, unless a config import already created it.
+  // Prefer the site's exported copy, so its UUID matches and a later config
+  // import sees no change.
+  $view_id = 'views.view.lms_sync_activity';
+  if (\Drupal::config($view_id)->isNew()) {
+    $data = \Drupal::service('config.storage.sync')->read($view_id);
+    if (!$data) {
+      $path = \Drupal::service('extension.list.module')->getPath('group_lms_user_sync') . '/config/install';
+      $data = (new FileStorage($path))->read($view_id);
+    }
+    \Drupal::entityTypeManager()->getStorage('view')->createFromStorageRecord($data)->save();
+  }
+
+  return t('Added the LMS sync activity report at /admin/group/reports/sync-activity.');
+}

@@ -3,9 +3,11 @@
 namespace Drupal\group_lms_user_sync\Plugin\QueueWorker;
 
 use Drupal\Core\Plugin\ContainerFactoryPluginInterface;
+use Drupal\Core\Queue\QueueFactory;
 use Drupal\Core\Queue\QueueWorkerBase;
 use Drupal\Core\Queue\SuspendQueueException;
 use Drupal\group_lms_user_sync\GroupLMSUserSyncAPI;
+use Drupal\group_lms_user_sync\SyncActivityRecorder;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
@@ -44,6 +46,20 @@ class GroupLmsSyncBatchWorker extends QueueWorkerBase implements ContainerFactor
   protected $logger;
 
   /**
+   * Records the LMS sync activity report.
+   *
+   * @var \Drupal\group_lms_user_sync\SyncActivityRecorder
+   */
+  protected $activity;
+
+  /**
+   * The queue factory.
+   *
+   * @var \Drupal\Core\Queue\QueueFactory
+   */
+  protected $queueFactory;
+
+  /**
    * Constructs a new GroupLmsSyncBatchWorker.
    *
    * @param array $configuration
@@ -56,11 +72,17 @@ class GroupLmsSyncBatchWorker extends QueueWorkerBase implements ContainerFactor
    *   The sync API service.
    * @param \Psr\Log\LoggerInterface $logger
    *   The logger.
+   * @param \Drupal\group_lms_user_sync\SyncActivityRecorder $activity
+   *   Records the LMS sync activity report.
+   * @param \Drupal\Core\Queue\QueueFactory $queue_factory
+   *   The queue factory.
    */
-  public function __construct(array $configuration, $plugin_id, $plugin_definition, GroupLMSUserSyncAPI $sync_api, LoggerInterface $logger) {
+  public function __construct(array $configuration, $plugin_id, $plugin_definition, GroupLMSUserSyncAPI $sync_api, LoggerInterface $logger, SyncActivityRecorder $activity, QueueFactory $queue_factory) {
     parent::__construct($configuration, $plugin_id, $plugin_definition);
     $this->syncApi = $sync_api;
     $this->logger = $logger;
+    $this->activity = $activity;
+    $this->queueFactory = $queue_factory;
   }
 
   /**
@@ -72,7 +94,9 @@ class GroupLmsSyncBatchWorker extends QueueWorkerBase implements ContainerFactor
       $plugin_id,
       $plugin_definition,
       $container->get('group_lms_user_sync.api'),
-      $container->get('logger.factory')->get('group_lms_user_sync')
+      $container->get('logger.factory')->get('group_lms_user_sync'),
+      $container->get('group_lms_user_sync.activity'),
+      $container->get('queue')
     );
   }
 
@@ -109,6 +133,14 @@ class GroupLmsSyncBatchWorker extends QueueWorkerBase implements ContainerFactor
       '@gids' => $label,
       '@result' => $result,
     ]);
+
+    // Add this batch to the pass totals. When it was the last batch, record
+    // the "pass finished" entry in the activity report. This item is still
+    // in the queue until this method returns, so 1 means none are left.
+    $this->activity->addRunToPass();
+    if ($this->queueFactory->get('group_lms_user_sync_batch')->numberOfItems() <= 1) {
+      $this->activity->finishPass();
+    }
   }
 
 }

@@ -19,6 +19,9 @@ use Drupal\Core\Logger\LoggerChannelFactoryInterface;
  * Queues group sync tasks in batches to prevent memory exhaustion.
  */
 function group_lms_user_sync_cron() {
+    // Delete LMS sync activity report entries older than 6 months.
+    \Drupal::service('group_lms_user_sync.activity')->prune();
+
     // Get the GroupLMSUserSyncAPI service.
     $sync_service = \Drupal::service('group_lms_user_sync.api');
 
@@ -44,6 +47,7 @@ function group_lms_user_sync_cron() {
           'gids' => array_map('intval', $chunk),
         ]);
       }
+      \Drupal::service('group_lms_user_sync.activity')->startPass($total_groups, (int) ceil($total_groups / $batch_size));
       \Drupal::logger('group_lms_user_sync')->info('Queued @count batches for @total groups (batch size: @size).', [
         '@count' => ceil($total_groups / $batch_size),
         '@total' => $total_groups,

@@ -9,3 +9,7 @@ delete group_log entity:
 administer group_log entity:
   title: 'Administer Group Log entity'
   restrict access: TRUE
+
+view lms sync activity report:
+  title: 'View the LMS sync activity report'
+  description: 'See what the LMS sync did and which accounts, OUs or runs had problems, at /admin/group/reports/sync-activity. The report lists usernames.'

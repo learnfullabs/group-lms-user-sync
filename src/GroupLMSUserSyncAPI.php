@@ -100,6 +100,20 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
   protected $repository;
 
   /**
+   * Records the LMS sync activity report.
+   *
+   * @var \Drupal\group_lms_user_sync\SyncActivityRecorder
+   */
+  protected $activity;
+
+  /**
+   * Why the last fetchClassListWithRetry() call failed, for the report.
+   *
+   * @var string
+   */
+  protected $lastFetchError = '';
+
+  /**
    * Constructs a new GroupLMSUserSyncAPI object.
    *
    * @param \Drupal\Core\Config\ConfigFactoryInterface $config_factory
@@ -110,13 +124,16 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
    *   The messenger.
    * @param \Drupal\key\KeyRepositoryInterface $repository
    *   Key Repository
+   * @param \Drupal\group_lms_user_sync\SyncActivityRecorder $activity
+   *   Records the LMS sync activity report.
    */
-  public function __construct(ConfigFactoryInterface $config_factory, LoggerChannelFactoryInterface $logger, MessengerInterface $messenger, KeyRepositoryInterface $repository)
+  public function __construct(ConfigFactoryInterface $config_factory, LoggerChannelFactoryInterface $logger, MessengerInterface $messenger, KeyRepositoryInterface $repository, SyncActivityRecorder $activity)
   {
     $this->configFactory = $config_factory;
     $this->logger = $logger->get('group_lms_user_sync');
     $this->messenger = $messenger;
     $this->repository = $repository;
+    $this->activity = $activity;
 
     $config = $this->configFactory->getEditable('group_lms_user_sync.settings');
     //$this->endpoint_id = $config->get('api_endpoint_info') ?? "";
@@ -136,7 +153,8 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
       $container->get('config'),
       $container->get('logger'),
       $container->get('messenger'),
-      $container->get('key.repository')
+      $container->get('key.repository'),
+      $container->get('group_lms_user_sync.activity')
     );
   }
 
@@ -179,6 +197,10 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
    */
   public function syncUsersToGroups(?array $group_ids = NULL): int
   {
+    $this->activity->startRun();
+    $run_started = time();
+    $full_run = $group_ids === NULL;
+
     if (isset($this->endpoint_id) && !empty($this->endpoint_id)) {
 
       // Get the key entities from Key module and check if they exist.
@@ -190,6 +212,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           '@public' => $this->endpoint_publickey,
           '@private' => $this->endpoint_privatekey,
         ]);
+        $this->activity->record('run_not_started', 'error', 'The sync could not start: the LMS API keys set in the module settings do not exist in the Key module.');
         return FALSE;
       }
 
@@ -268,12 +291,14 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                 // continue with the others, unless the API looks down.
                 $ous_failed++;
                 $consecutive_failed_ous++;
+                $this->activity->record('ou_failed', 'error', 'The LMS API request failed: ' . $this->lastFetchError . '. No enrollments were added or removed for this OU.', [], (int) $group_id, $group_name, (string) $ou);
                 if ($consecutive_failed_ous >= self::MAX_CONSECUTIVE_FAILED_OUS) {
                   // The LMS API looks down or is rejecting the key. Leave
                   // both the OU loop and the group loop; the summary below
                   // logs the stop.
                   $stopped_in = sprintf('"%s" (gid %d)', $group_name, $group_id);
                   $groups_processed++;
+                  $this->activity->record('run_stopped', 'error', sprintf('The sync stopped at this group after %d LMS API requests in a row failed: the API is probably down or rejecting the key. The rest of this batch was not synced; it is retried every few minutes until it succeeds.', self::MAX_CONSECUTIVE_FAILED_OUS), [], (int) $group_id, $group_name);
                   break 2;
                 }
                 continue;
@@ -294,6 +319,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                   '@gid' => $group_id,
                   '@reason' => $roster_error,
                 ]);
+                $this->activity->record('ou_skipped', 'error', 'The LMS API returned an unexpected roster (' . $roster_error . '). No enrollments were added or removed for this OU.', [], (int) $group_id, $group_name, (string) $ou);
                 continue;
               }
 
@@ -307,6 +333,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                     '@gid' => $group_id,
                     '@count' => $at_risk,
                   ]);
+                  $this->activity->record('ou_skipped', 'warning', sprintf('The LMS API returned an empty roster, so the %d member(s) enrolled through this OU were kept. If the course has ended, remove the OU from the group.', $at_risk), [], (int) $group_id, $group_name, (string) $ou);
                 }
                 else {
                   $this->logger->info('OU @ou in group "@group_name" (gid @gid): the LMS API returned an empty roster and no members are enrolled through this OU. Nothing to do.', [
@@ -322,6 +349,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
 
               if (is_array($classList) && (count($classList) > 0)) {
 
+                $this->activity->startOu((int) $group_id, $group_name, (string) $ou);
                 $this->unEnrollUser($group_id, $classList, $ou);
                 foreach ($classList as $grouping) {
                   foreach ($grouping as $account) {
@@ -372,6 +400,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
 
                     // Skip any accounts with roles we will ignore.
                     if ($role_id == '109' || $role_id == '116' || $role_id == '129') {
+                      $this->activity->accountIssue('ignored', sprintf('Account %s ignored: LMS role %s is not synced.', $username, $role_id));
                       // \Drupal::logger('group_lms_user_sync')->info('Skipped: Did not sync @user from @ou to @groupname (@groupid) because LMS Role ID: @role_id.', [
                       //   '@user' => $username,
                       //   '@ou' => $ou,
@@ -383,6 +412,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                       // Unknown role: skip before creating a Drupal user, so
                       // no account is left behind that is never enrolled.
                       $accounts_unknown_role++;
+                      $this->activity->accountIssue('unknown_role', sprintf('Account %s skipped: unknown LMS role %s. No Drupal account was created.', $username, $role_id));
                       $this->logger->warning('Skipped @user in OU @ou, group "@group_name" (gid @gid): unknown LMS role id @role_id. No account was created and no enrollment was made.', [
                         '@user' => $username,
                         '@ou' => $ou,
@@ -402,6 +432,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                           if (!$this->createNewUser($username, $user_email, $role_id)) {
                             // createNewUser() has logged the failure.
                             $accounts_failed++;
+                            $this->activity->accountIssue('failed', sprintf('Account %s failed: the Drupal account could not be created.', $username));
                             continue;
                           }
                         } else {
@@ -413,6 +444,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                       }
                       catch (\Throwable $e) {
                         $accounts_failed++;
+                        $this->activity->accountIssue('failed', sprintf('Account %s failed: %s: %s', $username, get_class($e), $this->sanitizeErrorMessage($e->getMessage())));
                         $this->logger->error('Failed to sync @user in OU @ou, group "@group_name" (gid @gid): @class: @message. Continuing with the next account.', [
                           '@user' => $username,
                           '@ou' => $ou,
@@ -425,6 +457,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
                     } // end if role
                   } // end $account loop
                 } // end classList loop
+                $this->activity->finishOu();
               } // end if ClassList
             }
           }
@@ -433,6 +466,8 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           $groups_processed++;
           $this->clearEntityMemory();
         }
+
+        $this->activity->setRunCounts($groups_processed, $ous_processed);
 
         // One summary entry per run (per queue batch when run from cron).
         $summary_args = [
@@ -462,14 +497,20 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
         else {
           $this->logger->info($summary, $summary_args);
         }
+        // Queued batches are totalled into one entry by the queue worker.
+        if ($full_run) {
+          $this->activity->recordFullRun($run_started);
+        }
       } else {
         // Endpoint URL was not set or is empty
         $this->logger->warning("Failed to set Endpoint URL");
+        $this->activity->record('run_not_started', 'error', 'The sync could not start: an LMS API key in the Key module is empty.');
         return FALSE;
       }
     } else {
       // Endpoint ID was not set or is empty
       $this->logger->warning("Failed to set Endpoint URL - Have you set up the Key Authentication Endpoint?");
+      $this->activity->record('run_not_started', 'error', 'The sync could not start: the LMS API base URL is not set in the module settings.');
       return FALSE;
     }
 
@@ -546,6 +587,8 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
     }
 
     $current_members = $group->getMembers();
+    // Members removed, keyed by the OU they were enrolled through.
+    $removed = [];
 
     foreach ($current_members as $member) {
       $user = $member->getUser();
@@ -562,6 +605,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
         // If group_ous is empty, remove all members with any OU value
         if (empty($valid_ous) || !in_array($ou_value, $valid_ous)) {
           $group->removeMember($user);
+          $removed[$ou_value] = ($removed[$ou_value] ?? 0) + 1;
 
           // Log group activity.
           $group_log_event = GroupLog::create([
@@ -574,6 +618,10 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           $group_log_event->save();
         }
       }
+    }
+
+    foreach ($removed as $ou_value => $count) {
+      $this->activity->recordOuRemoved($group_id, $group_name, (string) $ou_value, $count);
     }
   }
 
@@ -688,6 +736,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
     if (!$group) {
       // Check if Group exists
       $this->logger->error("Failed to load group using gid @gid", ['@gid' => $group_id]);
+      $this->activity->accountIssue('failed', sprintf('Account %s failed: group %s could not be loaded.', $username, $group_id));
     } else {
       $group_name = $group->label();
       $user_obj = user_load_by_name($username);
@@ -700,6 +749,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           '@gid' => $group_id,
           '@ou' => $ou,
         ]);
+        $this->activity->accountIssue('failed', sprintf('Account %s failed: no Drupal user with that username exists.', $username));
         return;
       }
 
@@ -772,6 +822,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
               '@roleid' => $role_id,
               '@user' => $username
             ]);
+            $this->activity->accountIssue('failed', sprintf('Account %s failed: LMS role %s has no group role mapping.', $username, $role_id));
             return;
         } //end switch
 
@@ -781,12 +832,14 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
             '@username' => $username,
             '@gid' => $group_id,
           ]);
+          $this->activity->accountIssue('failed', sprintf('Account %s failed: added to the group, but the membership could not be loaded to set its OU.', $username));
           return;
         }
 
         $group_relationship = $membership->getGroupRelationship();
         $group_relationship->field_course_ou->value = $ou;
         $group_relationship->save();
+        $this->activity->count('enrolled');
 
 
 
@@ -869,6 +922,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
 
           // Remove user as member from group
           $group->removeMember($user);
+          $this->activity->count('unenrolled');
 
           
 
@@ -924,6 +978,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
     $retry_delays = [10, 30];
     $attempt = 0;
     $last_error = '';
+    $this->lastFetchError = '';
     $context = [
       '@ou' => $ou,
       '@group_name' => $group_name,
@@ -959,6 +1014,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
             '@bytes' => strlen($body),
             '@type' => $request->getHeaderLine('Content-Type'),
           ]);
+          $this->lastFetchError = sprintf('HTTP %d, but the response is not valid JSON (%s)', $request->getStatusCode(), json_last_error_msg());
           return FALSE;
         }
         if ($data === FALSE) {
@@ -967,6 +1023,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           $this->logger->error('Skipped OU @ou in group "@group_name" (gid @gid): the LMS API returned HTTP @status with the JSON value false instead of a roster. No enrollments were added or removed for this OU.', $context + [
             '@status' => $request->getStatusCode(),
           ]);
+          $this->lastFetchError = sprintf('HTTP %d with the JSON value false instead of a roster', $request->getStatusCode());
           return FALSE;
         }
 
@@ -996,6 +1053,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
             '@code' => $code,
             '@message' => $this->sanitizeErrorMessage($e->getMessage()),
           ]);
+          $this->lastFetchError = sprintf('HTTP %d (not retried)', $code);
           return FALSE;
         }
 
@@ -1019,6 +1077,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
           '@class' => get_class($e),
           '@message' => $this->sanitizeErrorMessage($e->getMessage()),
         ]);
+        $this->lastFetchError = 'unexpected ' . get_class($e) . ': ' . $this->sanitizeErrorMessage($e->getMessage());
         return FALSE;
       }
     }
@@ -1027,6 +1086,7 @@ class GroupLMSUserSyncAPI implements ContainerInjectionInterface
       '@max' => $max_retries,
       '@message' => $last_error,
     ]);
+    $this->lastFetchError = sprintf('failed on all %d attempts. Last error: %s', $max_retries, $last_error);
     return FALSE;
   }
 

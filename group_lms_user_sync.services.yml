@@ -1,4 +1,8 @@
 services:
   group_lms_user_sync.api:
     class: Drupal\group_lms_user_sync\GroupLMSUserSyncAPI
-    arguments: ['@config.factory', '@logger.factory', '@messenger', '@key.repository']
+    arguments: ['@config.factory', '@logger.factory', '@messenger', '@key.repository', '@group_lms_user_sync.activity']
+
+  group_lms_user_sync.activity:
+    class: Drupal\group_lms_user_sync\SyncActivityRecorder
+    arguments: ['@entity_type.manager', '@state', '@datetime.time', '@date.formatter', '@logger.factory']
